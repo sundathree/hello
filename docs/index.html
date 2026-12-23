@@ -270,7 +270,7 @@ sudo cmake --install build</code></pre>
     <li>A window specific custom color always wins, and so do the titlebar colors of a color scheme an app picks for its own window (the color scheme menu of KDE apps, or special windows like private browser windows).</li>
 </ul>
 
-<p>A window decoration can't see the window contents, so a small KWin effect that comes with hello. does the reading: <em>hello Titlebar Color</em>, enabled by default and idle unless the setting is on. It reads a thin strip of the window on the GPU as soon as the window appears, before its first frame is shown, once more after the window has finished drawing, and again when the color scheme or the decoration settings change. A color that changes while the window is shown fades in.</p>
+<p>A window decoration can't see the window contents, so a small KWin effect that comes with hello. does the reading: <em>hello Titlebar Color</em>, enabled by default and idle unless the setting is on. It reads a thin strip of the window on the GPU as soon as the window appears, before its first frame is shown, once more after the window has finished drawing, again when the window redraws that strip, and when the color scheme or the decoration settings change. A color that changes while the window is shown fades in.</p>
 
 <div class="note">
     <p>The effect is only built when the development files of KWin 6.8 or newer are installed (<code>kwin6-devel</code> on openSUSE). Without it, the setting is greyed out with a note. Like KDE-Rounded-Corners it needs to be rebuilt after every KWin update (see <a href="#updating">Updating</a>).</p>

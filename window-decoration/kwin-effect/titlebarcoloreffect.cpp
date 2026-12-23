@@ -25,6 +25,7 @@
 #include <scene/shadowitem.h>
 #include <scene/windowitem.h>
 #include <scene/workspacescene.h>
+#include <wayland/surface.h>
 #include <window.h>
 
 #include <KDecoration3/Decoration>
@@ -55,6 +56,11 @@ namespace
     // when there is nothing to sample yet, try again a few times
     constexpr int s_retryDelay = 250;
     constexpr int s_maxAttempts = 5;
+
+    constexpr int s_resampleDelay = 150;
+    // a change of the sample itself is read again sooner than one elsewhere in the strip (a line of text being typed)
+    constexpr int s_sampleChangeInterval = 150;
+    constexpr int s_resampleInterval = 1000;
 
     // below this (premultiplied) alpha the window has not drawn anything there
     constexpr int s_minAlpha = 16;
@@ -90,6 +96,52 @@ namespace
     constexpr qreal s_bandCoverage = 0.97;
     // distinct colors to tell apart before the rest counts as content anyway
     constexpr int s_maxDistinctColors = 32;
+
+    constexpr int s_stripSampleRow = 1;
+
+    // in global logical coordinates
+    KWin::Rect sampleStrip( const KWin::RectF &client )
+    {
+        const int left = qFloor( client.x() );
+        const int width = qCeil( client.x() + client.width() ) - left;
+        const int height = s_stripSampleRow + s_tabSamples*s_tabSampleSpacing + 2;
+        return KWin::Rect( left, qFloor( client.y() + s_sampleY ) - s_stripSampleRow, width, height );
+    }
+
+    // in global logical coordinates
+    QPointF samplePoint( const KWin::RectF &frame, const KWin::RectF &client )
+    { return QPointF( std::clamp( frame.x() + s_sampleX, client.x(), client.x() + client.width() - 1 ), client.y() + s_sampleY ); }
+
+    struct DamageReach
+    {
+        bool strip = false;
+        bool sample = false;
+    };
+
+    // what the damage a client reports for its surface, in buffer coordinates, reaches: everything when unsure, so a change is never missed
+    DamageReach damageReach( KWin::EffectWindow *effectWindow, KWin::SurfaceInterface *surface, const KWin::Region &bufferDamage )
+    {
+        const QSizeF size = surface->size();
+        if( surface->bufferTransform() != KWin::OutputTransform::Normal || size.isEmpty() ) return { true, true };
+
+        const KWin::RectF surfaceGeometry = effectWindow->bufferGeometry();
+        const KWin::RectF source = surface->bufferSourceBox();
+        const qreal xScale = source.width()/size.width();
+        const qreal yScale = source.height()/size.height();
+        const auto reaches = [&]( const KWin::RectF &global )
+        {
+            const KWin::RectF inBuffer(
+                source.x() + ( global.x() - surfaceGeometry.x() )*xScale,
+                source.y() + ( global.y() - surfaceGeometry.y() )*yScale,
+                global.width()*xScale, global.height()*yScale );
+            return bufferDamage.intersects( inBuffer.roundedOut().adjusted( -1, -1, 1, 1 ) );
+        };
+
+        const KWin::RectF client = effectWindow->clientGeometry();
+        const QPointF point = samplePoint( effectWindow->frameGeometry(), client );
+        if( !reaches( sampleStrip( client ) ) ) return {};
+        return { true, reaches( KWin::RectF( qFloor( point.x() ), qFloor( point.y() ), 1, 1 ) ) };
+    }
 
     bool sameColor( const QColor &a, const QColor &b )
     {
@@ -271,7 +323,7 @@ namespace Hello
     //________________________________________________________________
     void TitleBarColorEffect::slotWindowDecorationChanged( KWin::EffectWindow *window )
     {
-        cancel( window );
+        forget( window );
         track( window );
     }
 
@@ -367,6 +419,102 @@ namespace Hello
     }
 
     //________________________________________________________________
+    void TitleBarColorEffect::follow( KWin::EffectWindow *window )
+    {
+        KWin::Window *client = window->window();
+        if( !client ) return;
+
+        Following &following = m_following[window];
+        following.lastRead.start();
+        if( !following.timer )
+        {
+            following.timer = new QTimer( this );
+            following.timer->setSingleShot( true );
+            connect( following.timer, &QTimer::timeout, this, [this, window]() { resample( window ); } );
+
+            // an X11 window may get its surface after it was added
+            following.surfaceChanged = connect( client, &KWin::Window::surfaceChanged, this, [this, window]() { follow( window ); } );
+        }
+
+        // not windowDamaged: it also fires for every repaint of the decoration, and says nothing about where
+        disconnect( following.surfaceDamaged );
+        if( KWin::SurfaceInterface *surface = client->surface() )
+        {
+            following.surfaceDamaged = connect( surface, &KWin::SurfaceInterface::damaged, this,
+                [this, window]( const KWin::Region &bufferDamage ) { slotSurfaceDamaged( window, bufferDamage ); } );
+        }
+    }
+
+    //________________________________________________________________
+    void TitleBarColorEffect::slotSurfaceDamaged( KWin::EffectWindow *window, const KWin::Region &bufferDamage )
+    {
+        if( m_pending.contains( window ) ) return;
+
+        auto it = m_following.find( window );
+        if( it == m_following.end() ) return;
+
+        KWin::SurfaceInterface *surface = window->window()->surface();
+        if( !surface ) return;
+        const DamageReach reach = damageReach( window, surface, bufferDamage );
+        if( !reach.strip ) return;
+
+        // the first redraw after a quiet while is read at once, later ones once the strip settles
+        QElapsedTimer &lastDamage = reach.sample ? it->lastSampleDamage : it->lastStripDamage;
+        const bool quietBefore = !lastDamage.isValid() || lastDamage.elapsed() >= s_resampleDelay;
+        it->lastStripDamage.start();
+        if( reach.sample )
+        {
+            it->lastSampleDamage.start();
+            it->sampleDamaged = true;
+        }
+        it->timer->start( quietBefore && it->lastRead.elapsed() >= minimumInterval( *it ) ? 0 : s_resampleDelay );
+    }
+
+    //________________________________________________________________
+    void TitleBarColorEffect::resample( KWin::EffectWindow *window )
+    {
+        auto it = m_following.find( window );
+        if( it == m_following.end() ) return;
+
+        // the decoration asks for a sample again when the setting is turned back on
+        if( window->isDeleted() || !wantsSample( window->decoration() ) )
+        {
+            unfollow( window );
+            return;
+        }
+
+        const qint64 sinceRead = it->lastRead.elapsed();
+        if( sinceRead < minimumInterval( *it ) )
+        {
+            it->timer->start( int( minimumInterval( *it ) - sinceRead ) );
+            return;
+        }
+
+        it->lastRead.start();
+        it->sampleDamaged = false;
+        const Reading reading = readColor( window );
+        if( reading.kind == Reading::Kind::Nothing ) return;
+        deliver( window, reading.kind == Reading::Kind::Color ? reading.color : QColor(), Delivery::Fade );
+    }
+
+    //________________________________________________________________
+    int TitleBarColorEffect::minimumInterval( const Following &following )
+    { return following.sampleDamaged ? s_sampleChangeInterval : s_resampleInterval; }
+
+    //________________________________________________________________
+    void TitleBarColorEffect::unfollow( KWin::EffectWindow *window )
+    {
+        auto it = m_following.find( window );
+        if( it == m_following.end() ) return;
+
+        disconnect( it->surfaceDamaged );
+        disconnect( it->surfaceChanged );
+        it->timer->stop();
+        it->timer->deleteLater();
+        m_following.erase( it );
+    }
+
+    //________________________________________________________________
     void TitleBarColorEffect::sample( KWin::EffectWindow *window )
     {
         auto it = m_pending.find( window );
@@ -384,7 +532,11 @@ namespace Hello
         {
             // nothing drawn there yet
             if( ++it->attempts < s_maxAttempts ) it->timer->start( s_retryDelay );
-            else cancel( window );
+            else
+            {
+                cancel( window );
+                follow( window );
+            }
             return;
         }
 
@@ -394,6 +546,7 @@ namespace Hello
         */
         cancel( window );
         deliver( window, reading.kind == Reading::Kind::Color ? reading.color : QColor(), Delivery::Fade );
+        follow( window );
     }
 
     //________________________________________________________________
@@ -409,9 +562,16 @@ namespace Hello
     }
 
     //________________________________________________________________
-    void TitleBarColorEffect::slotWindowGone( KWin::EffectWindow *window )
+    void TitleBarColorEffect::forget( KWin::EffectWindow *window )
     {
         cancel( window );
+        unfollow( window );
+    }
+
+    //________________________________________________________________
+    void TitleBarColorEffect::slotWindowGone( KWin::EffectWindow *window )
+    {
+        forget( window );
         m_highlightColors.remove( window );
         m_lastMoved.remove( window );
     }
@@ -610,20 +770,13 @@ namespace Hello
         const KWin::RectF client = effectWindow->clientGeometry();
         if( client.width() < 1 || client.height() < s_sampleY + 1 ) return {};
 
-        const qreal x = std::clamp( frame.x() + s_sampleX, client.x(), client.x() + client.width() - 1 );
-        const qreal y = client.y() + s_sampleY;
+        const qreal x = samplePoint( frame, client ).x();
 
-        /*
-        Render a strip across the window contents, from a logical pixel above the sample row to one
-        below the lowest tab bar spot (see s_tabSamples), at scale 1 and aligned to whole logical
-        pixels, and read its rows. Rendering just the sample pixel at the output scale reads nothing
-        at all for some windows at a fractional scale (a Qt widgets dialog at 1.25 did).
-        */
-        const int left = qFloor( client.x() );
-        const int width = qCeil( client.x() + client.width() ) - left;
-        constexpr int sampleRow = 1;
-        const int height = sampleRow + s_tabSamples*s_tabSampleSpacing + 2;
-        const QImage strip = renderContents( effectWindow, KWin::RectF( left, qFloor( y ) - sampleRow, width, height ), 1.0, QSize( width, height ) );
+        // a strip at scale 1: just the sample pixel at a fractional output scale reads nothing for some windows (a Qt widgets dialog at 1.25)
+        const KWin::Rect stripGeometry = sampleStrip( client );
+        const int left = stripGeometry.x();
+        constexpr int sampleRow = s_stripSampleRow;
+        const QImage strip = renderContents( effectWindow, KWin::RectF( stripGeometry ), 1.0, QSize( stripGeometry.width(), stripGeometry.height() ) );
         if( strip.isNull() ) return {};
 
         const auto colorAt = [&strip, left]( qreal globalX, int row ) -> QColor

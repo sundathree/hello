@@ -18,6 +18,7 @@ namespace KWin
 {
     class EffectWindow;
     class GLShader;
+    class Region;
 }
 
 namespace Hello
@@ -39,8 +40,8 @@ namespace Hello
     texture and reads it back: the color 20px from the left, unless that is a sidebar next
     to a toolbar or the highlight line of a tab bar, and nothing when the strip is content rather than a flat band of one or two
     colors (see readColor()). It happens when the window is added, before its first frame is painted,
-    and once more when the window has settled (or after the decoration asked for it),
-    never while painting the screen.
+    once more when the window has settled (or after the decoration asked for it), and again when
+    the window contents change right below the titlebar and settle, never while painting the screen.
 
     It also draws the decoration's highlight line around the window, over the window contents, which a
     decoration cannot paint over: a 1px ring along the window edge, right after KWin has drawn the
@@ -77,6 +78,14 @@ namespace Hello
         void scheduleSample( KWin::EffectWindow *window );
         void sample( KWin::EffectWindow *window );
 
+        //* after the first sample: sample again when the client redraws the strip below the titlebar (a theme change)
+        void follow( KWin::EffectWindow *window );
+        void slotSurfaceDamaged( KWin::EffectWindow *window, const KWin::Region &bufferDamage );
+        void resample( KWin::EffectWindow *window );
+        void unfollow( KWin::EffectWindow *window );
+
+        void forget( KWin::EffectWindow *window );
+
         //* hand the color to the decoration: at once, or fading to it for a window that is shown already
         enum class Delivery { Immediate, Fade };
         void deliver( KWin::EffectWindow *window, const QColor &color, Delivery delivery );
@@ -110,6 +119,20 @@ namespace Hello
         };
 
         QHash<KWin::EffectWindow*, Pending> m_pending;
+
+        struct Following
+        {
+            QTimer *timer = nullptr;
+            QElapsedTimer lastRead;
+            QElapsedTimer lastStripDamage;
+            QElapsedTimer lastSampleDamage;
+            bool sampleDamaged = false;
+            QMetaObject::Connection surfaceDamaged;
+            QMetaObject::Connection surfaceChanged;
+        };
+
+        QHash<KWin::EffectWindow*, Following> m_following;
+        static int minimumInterval( const Following &following );
 
         //* draw the highlight line of the decoration over the window contents
         void drawHighlight( const KWin::RenderTarget &renderTarget, const KWin::RenderViewport &viewport, KWin::EffectWindow *window,

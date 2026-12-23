@@ -1,7 +1,7 @@
 # Samples the color of the window contents right below the titlebar and hands it to
 # the hello decoration ("Titlebar Color" in the decoration settings, Effects tab).
 # A decoration plugin cannot see the window contents, KWin effects can: this effect
-# reads a single pixel on the GPU once per window and does nothing else.
+# reads a thin strip on the GPU when a window opens and when that strip is redrawn.
 
 kcoreaddons_add_plugin(hellotitlebarcolor
     SOURCES titlebarcoloreffect.cpp plugin.cpp
